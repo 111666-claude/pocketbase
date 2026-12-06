@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,6 +79,7 @@ func realtimeConnect(e *core.RequestEvent) error {
 		ce.App.SubscriptionsBroker().Register(ce.Client)
 		defer func() {
 			e.App.SubscriptionsBroker().Unregister(ce.Client.Id())
+			realtimeSendMutexes.Delete(ce.Client.Id())
 		}()
 
 		ce.App.Logger().Debug("Realtime connection established", slog.String("clientId", ce.Client.Id()))
@@ -88,7 +90,7 @@ func realtimeConnect(e *core.RequestEvent) error {
 		connectMsgEvent.Client = ce.Client
 		connectMsgEvent.Message = &subscriptions.Message{
 			Name: "PB_CONNECT",
-			Data: []byte(`{"clientId":"` + ce.Client.Id() + `"}`),
+			Data: []byte(`{"clientId":"` + ce.Client.Id() + `","cursor":` + strconv.FormatInt(realtimeEventLogFor(ce.App).lastEventId(), 10) + `}`),
 		}
 		connectMsgErr := ce.App.OnRealtimeMessageSend().Trigger(connectMsgEvent, func(me *core.RealtimeMessageEvent) error {
 			err := me.Message.WriteSSE(me.Response, me.Client.Id())
@@ -168,6 +170,16 @@ func realtimeConnect(e *core.RequestEvent) error {
 type realtimeSubscribeForm struct {
 	ClientId      string   `form:"clientId" json:"clientId"`
 	Subscriptions []string `form:"subscriptions" json:"subscriptions"`
+
+	// LastCursor is an optional id of the last received realtime event.
+	//
+	// When set, the retained record events that happened after it and that
+	// the client is currently allowed to see are replayed in their original
+	// order (an explicit error is returned if the cursor is too old or
+	// invalid and a full resync is required).
+	//
+	// When not set, no events are replayed (aka. the default behavior).
+	LastCursor *int64 `form:"lastCursor" json:"lastCursor"`
 }
 
 func (form *realtimeSubscribeForm) validate() error {
@@ -177,6 +189,7 @@ func (form *realtimeSubscribeForm) validate() error {
 			validation.Length(0, 1000),
 			validation.Each(validation.Length(0, 2500)),
 		),
+		validation.Field(&form.LastCursor, validation.Min(0)),
 	)
 }
 
@@ -230,17 +243,28 @@ func realtimeSetSubscriptions(e *core.RequestEvent) error {
 		// update auth state
 		e.Client.Set(RealtimeClientAuthKey, e.Auth)
 
-		// unsubscribe from any previous existing subscriptions
-		e.Client.Unsubscribe()
+		var subscribeErr error
+		if form.LastCursor != nil {
+			// replace the client subscriptions and replay the missed
+			// retained events that happened after the submitted cursor
+			subscribeErr = realtimeResubscribeWithReplay(e.App, e.Client, e.Subscriptions, *form.LastCursor)
+		} else {
+			// unsubscribe from any previous existing subscriptions
+			e.Client.Unsubscribe()
 
-		// subscribe to the new subscriptions
-		e.Client.Subscribe(e.Subscriptions...)
+			// subscribe to the new subscriptions
+			e.Client.Subscribe(e.Subscriptions...)
+		}
 
 		e.App.Logger().Debug(
 			"Realtime subscriptions updated",
 			slog.String("clientId", e.Client.Id()),
 			slog.Any("subscriptions", e.Subscriptions),
 		)
+
+		if subscribeErr != nil {
+			return subscribeErr
+		}
 
 		return execAfterSuccessTx(true, e.App, func() error {
 			return e.NoContent(http.StatusNoContent)
@@ -585,6 +609,7 @@ func realtimeResolveRecordCollection(app core.App, model core.Model) (collection
 type recordData struct {
 	Record any    `json:"record"` /* map or core.Record */
 	Action string `json:"action"`
+	Cursor int64  `json:"cursor"`
 }
 
 // Note: the optAccessCheckApp is there in case you want the access check
@@ -596,6 +621,15 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 	if collection == nil {
 		return errors.New("[broadcastRecord] Record collection not set")
 	}
+
+	// record the event in the bounded replay log BEFORE the subscribers check
+	// so that it could be replayed later even if there were no active
+	// subscribers at the time of the event
+	//
+	// note: in case of dryCache (aka. a delete in progress) the event is
+	// stored as uncommitted and it is committed/removed once the operation
+	// finalizes (see realtimeBroadcastDryCacheKey and realtimeUnsetDryCacheKey)
+	event := realtimeEventLogFor(app).append(getDryCacheKey(action, record), action, record, !dryCache)
 
 	chunks := app.SubscriptionsBroker().ChunkedClients(clientsChunkSize)
 	if len(chunks) == 0 {
@@ -613,7 +647,7 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 		(collection.Id + "?"):   collection.ListRule,
 	}
 
-	dryCacheKey := getDryCacheKey(action, record)
+	dryCacheKey := event.key
 
 	group := new(errgroup.Group)
 
@@ -627,140 +661,28 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 			var clientAuth *core.Record
 
 			for _, client := range chunk {
-				// note: not executed concurrently to avoid races and to ensure
-				// that the access checks are applied for the current record db state
-				for prefix, rule := range subscriptionRuleMap {
-					subs := client.Subscriptions(prefix)
-					if len(subs) == 0 {
-						continue
-					}
+				clientAuth, _ = client.Get(RealtimeClientAuthKey).(*core.Record)
 
-					clientAuth, _ = client.Get(RealtimeClientAuthKey).(*core.Record)
+				messages := realtimeClientRecordMessages(
+					app,
+					accessCheckApp,
+					client,
+					clientAuth,
+					action,
+					record,
+					event.id,
+					subscriptionRuleMap,
+					func(record *core.Record, requestInfo *core.RequestInfo, rule *string) bool {
+						return realtimeCanAccessRecord(accessCheckApp, record, requestInfo, rule)
+					},
+				)
 
-					for sub, options := range subs {
-						// mock request data
-						requestInfo := &core.RequestInfo{
-							Context: core.RequestInfoContextRealtime,
-							Method:  "GET",
-							Query:   options.Query,
-							Headers: options.Headers,
-							Auth:    clientAuth,
-						}
-
-						if !realtimeCanAccessRecord(accessCheckApp, record, requestInfo, rule) {
-							continue
-						}
-
-						// create a clean record copy without expand and unknown fields because we don't know yet
-						// which exact fields the client subscription requested or has permissions to access
-						cleanRecord := record.Fresh()
-
-						// -------------------------------------------
-						// @todo consider with the refactoring whether
-						// the default enriching used by the regular APIs
-						// can be reused here too to avoid eventual future
-						// discrepencies in the record event data
-						//
-						// https://github.com/pocketbase/pocketbase/issues/7721
-						// -------------------------------------------
-
-						// enable hidden fields for superuser subscribers
-						if requestInfo.HasSuperuserAuth() {
-							cleanRecord.Unhide(collection.Fields.FieldNames()...)
-						}
-
-						// trigger the enrich hooks
-						enrichErr := triggerRecordEnrichHooks(app, requestInfo, []*core.Record{cleanRecord}, func() error {
-							// apply expand
-							rawExpand := options.Query[expandQueryParam]
-							if rawExpand != "" {
-								expandErrs := app.ExpandRecord(cleanRecord, strings.Split(rawExpand, ","), expandFetch(app, requestInfo))
-								if len(expandErrs) > 0 {
-									app.Logger().Debug(
-										"[broadcastRecord] expand errors",
-										slog.String("id", cleanRecord.Id),
-										slog.String("collectionName", cleanRecord.Collection().Name),
-										slog.String("sub", sub),
-										slog.String("expand", rawExpand),
-										slog.Any("errors", expandErrs),
-									)
-								}
-							}
-
-							// ignore the auth record email visibility checks
-							// for auth owner, superuser or manager
-							if collection.IsAuth() {
-								if isSameAuth(clientAuth, cleanRecord) ||
-									realtimeCanAccessRecord(accessCheckApp, cleanRecord, requestInfo, collection.ManageRule) {
-									cleanRecord.IgnoreEmailVisibility(true)
-								}
-							}
-
-							return nil
-						})
-						if enrichErr != nil {
-							app.Logger().Debug(
-								"[broadcastRecord] record enrich error",
-								slog.String("id", cleanRecord.Id),
-								slog.String("collectionName", cleanRecord.Collection().Name),
-								slog.String("sub", sub),
-								slog.Any("error", enrichErr),
-							)
-							continue
-						}
-
-						data := &recordData{
-							Action: action,
-							Record: cleanRecord,
-						}
-
-						// check fields
-						rawFields := options.Query[fieldsQueryParam]
-						if rawFields != "" {
-							decoded, err := picker.Pick(cleanRecord, rawFields)
-							if err == nil {
-								data.Record = decoded
-							} else {
-								app.Logger().Debug(
-									"[broadcastRecord] pick fields error",
-									slog.String("id", cleanRecord.Id),
-									slog.String("collectionName", cleanRecord.Collection().Name),
-									slog.String("sub", sub),
-									slog.String("fields", rawFields),
-									slog.String("error", err.Error()),
-								)
-							}
-						}
-
-						dataBytes, err := json.Marshal(data)
-						if err != nil {
-							app.Logger().Debug(
-								"[broadcastRecord] data marshal error",
-								slog.String("id", cleanRecord.Id),
-								slog.String("collectionName", cleanRecord.Collection().Name),
-								slog.String("error", err.Error()),
-							)
-							continue
-						}
-
-						msg := subscriptions.Message{
-							Name: sub,
-							Data: dataBytes,
-						}
-
-						if dryCache {
-							messages, ok := client.Get(dryCacheKey).([]subscriptions.Message)
-							if !ok {
-								messages = []subscriptions.Message{msg}
-							} else {
-								messages = append(messages, msg)
-							}
-							client.Set(dryCacheKey, messages)
-						} else {
-							routine.FireAndForget(func() {
-								client.Send(msg)
-							})
-						}
+				for _, msg := range messages {
+					if dryCache {
+						cached, _ := client.Get(dryCacheKey).([]realtimeQueuedMessage)
+						client.Set(dryCacheKey, append(cached, realtimeQueuedMessage{Message: msg, Cursor: event.id}))
+					} else {
+						realtimeSendToClient(client, msg, event.id)
 					}
 				}
 			}
@@ -772,8 +694,158 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 	return group.Wait()
 }
 
+// realtimeClientRecordMessages builds the record event messages that should
+// be delivered to the specified client based on its subscriptions and the
+// current record visibility.
+//
+// The canAccess argument allows customizing the applied access check
+// (eg. for replayed delete events the record no longer exists in the db).
+//
+// note: not executed concurrently to avoid races and to ensure
+// that the access checks are applied for the current record db state
+func realtimeClientRecordMessages(
+	app core.App,
+	accessCheckApp core.App,
+	client subscriptions.Client,
+	clientAuth *core.Record,
+	action string,
+	record *core.Record,
+	cursor int64,
+	subscriptionRuleMap map[string]*string,
+	canAccess func(record *core.Record, requestInfo *core.RequestInfo, rule *string) bool,
+) []subscriptions.Message {
+	collection := record.Collection()
+
+	var result []subscriptions.Message
+
+	for prefix, rule := range subscriptionRuleMap {
+		subs := client.Subscriptions(prefix)
+		if len(subs) == 0 {
+			continue
+		}
+
+		for sub, options := range subs {
+			// mock request data
+			requestInfo := &core.RequestInfo{
+				Context: core.RequestInfoContextRealtime,
+				Method:  "GET",
+				Query:   options.Query,
+				Headers: options.Headers,
+				Auth:    clientAuth,
+			}
+
+			if !canAccess(record, requestInfo, rule) {
+				continue
+			}
+
+			// create a clean record copy without expand and unknown fields because we don't know yet
+			// which exact fields the client subscription requested or has permissions to access
+			cleanRecord := record.Fresh()
+
+			// -------------------------------------------
+			// @todo consider with the refactoring whether
+			// the default enriching used by the regular APIs
+			// can be reused here too to avoid eventual future
+			// discrepencies in the record event data
+			//
+			// https://github.com/pocketbase/pocketbase/issues/7721
+			// -------------------------------------------
+
+			// enable hidden fields for superuser subscribers
+			if requestInfo.HasSuperuserAuth() {
+				cleanRecord.Unhide(collection.Fields.FieldNames()...)
+			}
+
+			// trigger the enrich hooks
+			enrichErr := triggerRecordEnrichHooks(app, requestInfo, []*core.Record{cleanRecord}, func() error {
+				// apply expand
+				rawExpand := options.Query[expandQueryParam]
+				if rawExpand != "" {
+					expandErrs := app.ExpandRecord(cleanRecord, strings.Split(rawExpand, ","), expandFetch(app, requestInfo))
+					if len(expandErrs) > 0 {
+						app.Logger().Debug(
+							"[broadcastRecord] expand errors",
+							slog.String("id", cleanRecord.Id),
+							slog.String("collectionName", cleanRecord.Collection().Name),
+							slog.String("sub", sub),
+							slog.String("expand", rawExpand),
+							slog.Any("errors", expandErrs),
+						)
+					}
+				}
+
+				// ignore the auth record email visibility checks
+				// for auth owner, superuser or manager
+				if collection.IsAuth() {
+					if isSameAuth(clientAuth, cleanRecord) ||
+						realtimeCanAccessRecord(accessCheckApp, cleanRecord, requestInfo, collection.ManageRule) {
+						cleanRecord.IgnoreEmailVisibility(true)
+					}
+				}
+
+				return nil
+			})
+			if enrichErr != nil {
+				app.Logger().Debug(
+					"[broadcastRecord] record enrich error",
+					slog.String("id", cleanRecord.Id),
+					slog.String("collectionName", cleanRecord.Collection().Name),
+					slog.String("sub", sub),
+					slog.Any("error", enrichErr),
+				)
+				continue
+			}
+
+			data := &recordData{
+				Action: action,
+				Record: cleanRecord,
+				Cursor: cursor,
+			}
+
+			// check fields
+			rawFields := options.Query[fieldsQueryParam]
+			if rawFields != "" {
+				decoded, err := picker.Pick(cleanRecord, rawFields)
+				if err == nil {
+					data.Record = decoded
+				} else {
+					app.Logger().Debug(
+						"[broadcastRecord] pick fields error",
+						slog.String("id", cleanRecord.Id),
+						slog.String("collectionName", cleanRecord.Collection().Name),
+						slog.String("sub", sub),
+						slog.String("fields", rawFields),
+						slog.String("error", err.Error()),
+					)
+				}
+			}
+
+			dataBytes, err := json.Marshal(data)
+			if err != nil {
+				app.Logger().Debug(
+					"[broadcastRecord] data marshal error",
+					slog.String("id", cleanRecord.Id),
+					slog.String("collectionName", cleanRecord.Collection().Name),
+					slog.String("error", err.Error()),
+				)
+				continue
+			}
+
+			result = append(result, subscriptions.Message{
+				Name: sub,
+				Data: dataBytes,
+			})
+		}
+	}
+
+	return result
+}
+
 // realtimeBroadcastDryCacheKey broadcasts the dry cached key related messages.
 func realtimeBroadcastDryCacheKey(app core.App, key string) error {
+	// mark the related replay log event (if any) as committed so that it can be replayed
+	realtimeEventLogFor(app).commitByKey(key)
+
 	chunks := app.SubscriptionsBroker().ChunkedClients(clientsChunkSize)
 	if len(chunks) == 0 {
 		return nil // no subscribers
@@ -784,7 +856,7 @@ func realtimeBroadcastDryCacheKey(app core.App, key string) error {
 	for _, chunk := range chunks {
 		group.Go(routine.SafeWrap(func() error {
 			for _, client := range chunk {
-				messages, ok := client.Get(key).([]subscriptions.Message)
+				messages, ok := client.Get(key).([]realtimeQueuedMessage)
 				if !ok {
 					continue
 				}
@@ -793,11 +865,9 @@ func realtimeBroadcastDryCacheKey(app core.App, key string) error {
 
 				client := client
 
-				routine.FireAndForget(func() {
-					for _, msg := range messages {
-						client.Send(msg)
-					}
-				})
+				for _, msg := range messages {
+					realtimeSendToClient(client, msg.Message, msg.Cursor)
+				}
 			}
 
 			return nil
@@ -809,6 +879,9 @@ func realtimeBroadcastDryCacheKey(app core.App, key string) error {
 
 // realtimeUnsetDryCacheKey removes the dry cached key related messages.
 func realtimeUnsetDryCacheKey(app core.App, key string) error {
+	// remove the related uncommitted replay log event (if any)
+	realtimeEventLogFor(app).removeByKey(key)
+
 	chunks := app.SubscriptionsBroker().ChunkedClients(clientsChunkSize)
 	if len(chunks) == 0 {
 		return nil // no subscribers

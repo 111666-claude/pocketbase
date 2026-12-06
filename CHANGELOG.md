@@ -1,5 +1,12 @@
 ## v0.40.6 (WIP)
 
+- Added opt-in realtime events replay to allow clients to recover the missed record events after a brief disconnect.
+    Each record realtime message and the `PB_CONNECT` message now include a monotonic `cursor` field and the `POST /api/realtime` subscriptions request accepts an optional `lastCursor` parameter.
+    When `lastCursor` is submitted, the retained events after it that the client is currently allowed to see are replayed in their original order (access is rechecked against the current auth and collection rules state, so revoked permissions or invalidated tokens won't replay old private content).
+    If the cursor is too old or invalid (eg. the missed events were evicted from the bounded log), the request fails with a `stale_realtime_cursor` data code error response indicating that a full resync is required.
+    The number of retained events can be adjusted with `apis.RealtimeEventLogLimit` (default 500).
+    Clients that don't submit `lastCursor` keep the existing behavior.
+
 - Replaced the GitHub update command with update from the new host in relation to [#7841](https://github.com/pocketbase/pocketbase/discussions/7841).
     Note that this will be most likely the last release here on GitHub. The next time when you run update, new releases will be fetched from `https://ganigeorgiev.com` _(there is nothing there yet)_.
 

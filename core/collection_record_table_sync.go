@@ -31,12 +31,15 @@ func (app *BaseApp) SyncRecordTableSchema(newCollection *Collection, oldCollecti
 
 			fields := newCollection.Fields
 
-			cols := make(map[string]string, len(fields))
+			cols := make(map[string]string, len(fields)+1)
 
 			// add fields definition
 			for _, field := range fields {
 				cols[field.GetName()] = field.ColumnType(app)
 			}
+
+			// reserved optimistic-concurrency version column (managed by core)
+			cols[RecordVersionColumn] = "INTEGER DEFAULT 1 NOT NULL"
 
 			// create table
 			if _, err := txApp.DB().CreateTable(tableName, cols).Execute(); err != nil {
@@ -75,6 +78,12 @@ func (app *BaseApp) SyncRecordTableSchema(newCollection *Collection, oldCollecti
 			if err != nil {
 				return err
 			}
+		}
+
+		// ensure the reserved optimistic-concurrency version column exists
+		// (safety net for tables created before the versioning feature)
+		if err := ensureRecordVersionColumn(txApp, newTableName); err != nil {
+			return err
 		}
 
 		// check for deleted columns

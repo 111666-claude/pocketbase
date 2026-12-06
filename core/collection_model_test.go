@@ -1340,7 +1340,7 @@ func TestCollectionSaveModel(t *testing.T) {
 			},
 			expectError: false,
 			expectColumns: []string{
-				"id", "example",
+				"id", "example", core.RecordVersionColumn,
 			},
 		},
 		{
@@ -1356,7 +1356,7 @@ func TestCollectionSaveModel(t *testing.T) {
 			expectError: false,
 			expectColumns: []string{
 				"id", "email", "tokenKey", "password",
-				"verified", "emailVisibility", "example",
+				"verified", "emailVisibility", "example", core.RecordVersionColumn,
 			},
 		},
 		{
@@ -1387,7 +1387,7 @@ func TestCollectionSaveModel(t *testing.T) {
 			expectError: false,
 			expectColumns: []string{
 				"id", "select_one", "select_many", "rel_one", "rel_many",
-				"total_updated", "created", "updated", "example",
+				"total_updated", "created", "updated", "example", core.RecordVersionColumn,
 			},
 		},
 		{
@@ -1403,7 +1403,7 @@ func TestCollectionSaveModel(t *testing.T) {
 			expectError: false,
 			expectColumns: []string{
 				"id", "email", "emailVisibility", "password", "tokenKey",
-				"verified", "username", "name_updated", "created", "updated", "example",
+				"verified", "username", "name_updated", "created", "updated", "example", core.RecordVersionColumn,
 			},
 		},
 		{
@@ -1437,7 +1437,7 @@ func TestCollectionSaveModel(t *testing.T) {
 			},
 			expectError: false,
 			expectColumns: []string{
-				"id", "email", "emailVisibility", "password", "tokenKey", "verified",
+				"id", "email", "emailVisibility", "password", "tokenKey", "verified", core.RecordVersionColumn,
 			},
 		},
 	}

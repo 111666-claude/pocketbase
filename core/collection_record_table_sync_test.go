@@ -55,7 +55,7 @@ func TestSyncRecordTableSchema(t *testing.T) {
 			"new base collection",
 			baseCol,
 			nil,
-			[]string{"id", "test"},
+			[]string{"id", "test", core.RecordVersionColumn},
 			0,
 		},
 		{
@@ -65,6 +65,7 @@ func TestSyncRecordTableSchema(t *testing.T) {
 			[]string{
 				"id", "test", "email", "verified",
 				"emailVisibility", "tokenKey", "password",
+				core.RecordVersionColumn,
 			},
 			3,
 		},
@@ -72,14 +73,14 @@ func TestSyncRecordTableSchema(t *testing.T) {
 			"no changes",
 			oldCollection,
 			oldCollection,
-			[]string{"id", "created", "updated", "title", "active"},
+			[]string{"id", "created", "updated", "title", "active", core.RecordVersionColumn},
 			3,
 		},
 		{
 			"renamed table, deleted column, renamed columnd and new column",
 			updatedCollection,
 			oldCollection,
-			[]string{"id", "created", "updated", "title_renamed", "new_field"},
+			[]string{"id", "created", "updated", "title_renamed", "new_field", core.RecordVersionColumn},
 			1,
 		},
 	}

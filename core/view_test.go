@@ -136,7 +136,7 @@ func TestSaveView(t *testing.T) {
 				"id", "created", "updated",
 				"password", "tokenKey", "email",
 				"emailVisibility", "verified",
-				"c",
+				"c", core.RecordVersionColumn,
 			},
 		},
 		{

@@ -201,6 +201,7 @@ func recordView(e *core.RequestEvent) error {
 		}
 
 		return execAfterSuccessTx(true, e.App, func() error {
+			setRecordVersionHeaders(e.RequestEvent, e.Record.Version())
 			return e.JSON(http.StatusOK, e.Record)
 		})
 	})
@@ -358,6 +359,7 @@ func recordCreate(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 			}
 
 			err = execAfterSuccessTx(responseWriteAfterTx, e.App, func() error {
+				setRecordVersionHeaders(e.RequestEvent, e.Record.Version())
 				return e.JSON(http.StatusOK, e.Record)
 			})
 			if err != nil {
@@ -461,6 +463,26 @@ func recordUpdate(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 			return firstApiError(err, e.NotFoundError("", err))
 		}
 
+		// Optional optimistic concurrency precondition.
+		//
+		// The check is performed against the access-authorized record fetched
+		// above and BEFORE the OnRecordUpdateRequest hook chain and form
+		// submission, so a request whose seen version is already stale fails
+		// fast with 409 without triggering hooks, file replacement or
+		// realtime broadcasts. The expected version is also attached to the
+		// record so the persistence layer can repeat the compare atomically
+		// inside the UPDATE statement (race backstop for concurrent clients).
+		expectedVersion, hasVersionPrecondition, versionApiErr := parseRecordVersionPrecondition(e, data)
+		if versionApiErr != nil {
+			return versionApiErr
+		}
+		if hasVersionPrecondition && record.Version() != expectedVersion {
+			return newRecordVersionConflictApiError(e, record.Version(), expectedVersion)
+		}
+		if hasVersionPrecondition {
+			record.SetExpectedVersion(expectedVersion)
+		}
+
 		form := forms.NewRecordUpsert(e.App, record)
 		if hasSuperuserAuth {
 			form.GrantSuperuserAccess()
@@ -488,6 +510,16 @@ func recordUpdate(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 
 			err := form.Submit()
 			if err != nil {
+				// Atomic CAS loss (another request committed between the
+				// early check and the conditional UPDATE): surface the
+				// current version as a 409 instead of a generic 400.
+				if hasVersionPrecondition {
+					if conflictApiErr := recordVersionConflictApiError(
+						e.RequestEvent, collection, recordId, expectedVersion, ruleFunc, err,
+					); conflictApiErr != nil {
+						return conflictApiErr
+					}
+				}
 				return firstApiError(err, e.BadRequestError("Failed to update record.", err))
 			}
 
@@ -497,6 +529,7 @@ func recordUpdate(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 			}
 
 			err = execAfterSuccessTx(responseWriteAfterTx, e.App, func() error {
+				setRecordVersionHeaders(e.RequestEvent, e.Record.Version())
 				return e.JSON(http.StatusOK, e.Record)
 			})
 			if err != nil {
@@ -582,6 +615,21 @@ func recordDelete(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 			return e.NotFoundError("", err)
 		}
 
+		// Optional optimistic concurrency precondition for delete (same
+		// contract as update; query/header channels are the most common for
+		// DELETE requests). Fast-fail before the delete request hook chain so
+		// a stale delete triggers no hooks, file cleanup or broadcast.
+		expectedVersion, hasVersionPrecondition, versionApiErr := parseRecordVersionPrecondition(e, requestInfo.Body)
+		if versionApiErr != nil {
+			return versionApiErr
+		}
+		if hasVersionPrecondition && record.Version() != expectedVersion {
+			return newRecordVersionConflictApiError(e, record.Version(), expectedVersion)
+		}
+		if hasVersionPrecondition {
+			record.SetExpectedVersion(expectedVersion)
+		}
+
 		var isOptFinalizerCalled bool
 
 		event := new(core.RecordRequestEvent)
@@ -591,6 +639,14 @@ func recordDelete(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 
 		hookErr := e.App.OnRecordDeleteRequest().Trigger(event, func(e *core.RecordRequestEvent) error {
 			if err := e.App.Delete(e.Record); err != nil {
+				// Atomic CAS loss in the delete statement -> 409 with current version
+				if hasVersionPrecondition {
+					if conflictApiErr := recordVersionConflictApiError(
+						e.RequestEvent, collection, recordId, expectedVersion, ruleFunc, err,
+					); conflictApiErr != nil {
+						return conflictApiErr
+					}
+				}
 				return firstApiError(err, e.BadRequestError("Failed to delete record. Make sure that the record is not part of a required relation reference.", err))
 			}
 

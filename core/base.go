@@ -440,6 +440,12 @@ func (app *BaseApp) Bootstrap() error {
 			return err
 		}
 
+		// provision the core-managed record version column (optional
+		// optimistic concurrency) on any legacy/missing collection table
+		if err := app.EnsureRecordVersionColumns(); err != nil {
+			return err
+		}
+
 		if err := app.ReloadCachedCollections(); err != nil {
 			return err
 		}

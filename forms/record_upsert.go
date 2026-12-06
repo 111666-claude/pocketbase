@@ -219,6 +219,12 @@ func (form *RecordUpsert) DrySubmit(callback func(txApp core.App, drySavedRecord
 
 	clone := form.record.Clone()
 
+	// DrySubmit is a non-persisting dry run (and its parent-transaction
+	// compensation performs manual reverse saves); keep the reserved record
+	// version stable so that the dry run is fully transparent to the version
+	// precondition mechanism.
+	clone.SkipVersionAdvance()
+
 	// set an id if it doesn't have already
 	// (the value doesn't matter; it is used only during the manual delete/update rollback)
 	if clone.IsNew() && clone.Id == "" {

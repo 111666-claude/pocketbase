@@ -130,11 +130,43 @@ func (app *BaseApp) delete(ctx context.Context, model Model, isForAuxDB bool) er
 			}
 
 			return baseLockRetry(func(attempt int) error {
-				_, err := db.Delete(e.Model.TableName(), dbx.HashExp{
+				deleteWhere := dbx.HashExp{
 					idColumn: pk,
-				}).WithContext(e.Context).Execute()
+				}
+				var expectedVersion int64
+				hasPrecondition := false
+				if rec, isRecord := e.Model.(*Record); isRecord {
+					if v, ok := rec.VersionPrecondition(); ok {
+						expectedVersion = v
+						hasPrecondition = true
+						deleteWhere[RecordVersionColumn] = v
+					}
+				}
 
-				return err
+				res, err := db.Delete(e.Model.TableName(), deleteWhere).WithContext(e.Context).Execute()
+				if err != nil {
+					return err
+				}
+
+				if hasPrecondition {
+					affected, _ := res.RowsAffected()
+					if affected == 0 {
+						// the stored version changed (or the row was removed) since the client's read
+						if rec, isRecord := e.Model.(*Record); isRecord {
+							return &RecordVersionConflictError{
+								Collection:      rec.Collection().Name,
+								RecordID:        rec.Id,
+								ExpectedVersion: expectedVersion,
+							}
+						}
+						return &RecordVersionConflictError{
+							RecordID:        cast.ToString(pk),
+							ExpectedVersion: expectedVersion,
+						}
+					}
+				}
+
+				return nil
 			}, defaultMaxLockRetries)
 		})
 	})
@@ -311,6 +343,11 @@ func (app *BaseApp) create(ctx context.Context, model Model, withValidations boo
 						return errors.New("empty primary key is not allowed when using the DBExporter interface")
 					}
 
+					// initialize the reserved record version column
+					if rec, isRecord := e.Model.(*Record); isRecord && !rec.skipVersionAdvance {
+						data[RecordVersionColumn] = RecordInitialVersion
+					}
+
 					_, err = db.Insert(e.Model.TableName(), data).WithContext(e.Context).Execute()
 
 					return err
@@ -323,6 +360,11 @@ func (app *BaseApp) create(ctx context.Context, model Model, withValidations boo
 			}
 
 			e.Model.MarkAsNotNew()
+
+			// keep the in-memory record version in sync with the inserted row
+			if rec, isRecord := e.Model.(*Record); isRecord && !rec.skipVersionAdvance {
+				rec.bumpPersistedVersion(RecordInitialVersion)
+			}
 
 			return nil
 		})
@@ -402,11 +444,56 @@ func (app *BaseApp) update(ctx context.Context, model Model, withValidations boo
 						return errors.New("primary key change is not allowed")
 					}
 
-					_, err = db.Update(e.Model.TableName(), data, dbx.HashExp{
+					updateWhere := dbx.HashExp{
 						idColumn: e.Model.LastSavedPK(),
-					}).WithContext(e.Context).Execute()
+					}
+					newVersion := int64(0)
+					var versionRec *Record
+					var versionExpected int64
+					hasVersionPrecondition := false
+					if rec, isRecord := e.Model.(*Record); isRecord {
+						versionRec = rec
 
-					return err
+						// atomic optimistic compare when the client submitted the seen version
+						if expected, hasPrecondition := rec.VersionPrecondition(); hasPrecondition {
+							hasVersionPrecondition = true
+							versionExpected = expected
+							updateWhere[RecordVersionColumn] = expected
+						}
+
+						// advance the reserved version column on every real update
+						// (skipped for internal dry-run/compensation writes)
+						if !rec.skipVersionAdvance {
+							newVersion = rec.Version() + 1
+							if hasVersionPrecondition {
+								newVersion = versionExpected + 1
+							}
+							data[RecordVersionColumn] = newVersion
+						}
+					}
+
+					res, err := db.Update(e.Model.TableName(), data, updateWhere).WithContext(e.Context).Execute()
+					if err != nil {
+						return err
+					}
+
+					if versionRec != nil && hasVersionPrecondition {
+						affected, _ := res.RowsAffected()
+						if affected == 0 {
+							// the stored version changed (or the row was removed) since the client's read
+							return &RecordVersionConflictError{
+								Collection:      versionRec.Collection().Name,
+								RecordID:        versionRec.Id,
+								ExpectedVersion: versionExpected,
+							}
+						}
+					}
+
+					if versionRec != nil && !versionRec.skipVersionAdvance {
+						versionRec.bumpPersistedVersion(newVersion)
+					}
+
+					return nil
 				}
 
 				return db.Model(e.Model).WithContext(e.Context).Update()

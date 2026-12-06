@@ -50,6 +50,20 @@ type Record struct {
 	exportCustomData      bool
 	ignoreEmailVisibility bool
 	ignoreUnchangedFields bool
+
+	// recordVersion is the value of the reserved "version" column of the
+	// record's table row. It is populated on scan and advanced after writes.
+	recordVersion int64
+
+	// expectedVersion is the optional optimistic concurrency precondition
+	// for the next write (see Record.SetExpectedVersion).
+	expectedVersion *int64
+
+	// skipVersionAdvance disables the automatic monotonic version increment
+	// for the next persistence write. It is used by internal dry-run and
+	// compensation flows (e.g. forms.RecordUpsert.DrySubmit) whose writes
+	// must leave the persisted version unchanged.
+	skipVersionAdvance bool
 }
 
 const systemHookIdRecord = "__pbRecordSystemHook__"
@@ -512,6 +526,12 @@ func newRecordFromNullStringMap(collection *Collection, data dbx.NullStringMap) 
 		}
 	}
 
+	// load the reserved optimistic-concurrency version column (if present;
+	// view records and legacy tables without the column simply stay at 0)
+	if versionRaw, ok := data[RecordVersionColumn]; ok && versionRaw.Valid {
+		record.recordVersion = cast.ToInt64(versionRaw.String)
+	}
+
 	record.BaseModel.PostScan()
 
 	return record, nil
@@ -622,6 +642,9 @@ func (m *Record) Original() *Record {
 
 	newRecord.originalData = maps.Clone(m.originalData)
 
+	// the reserved version column is part of the original db row state
+	newRecord.recordVersion = m.recordVersion
+
 	if newRecord.originalData[FieldNameId] != nil {
 		newRecord.lastSavedPK = cast.ToString(newRecord.originalData[FieldNameId])
 		newRecord.Id = newRecord.lastSavedPK
@@ -658,6 +681,11 @@ func (m *Record) Clone() *Record {
 	newRecord.exportCustomData = m.exportCustomData
 	newRecord.ignoreEmailVisibility = m.ignoreEmailVisibility
 	newRecord.ignoreUnchangedFields = m.ignoreUnchangedFields
+	newRecord.recordVersion = m.recordVersion
+	if m.expectedVersion != nil {
+		v := *m.expectedVersion
+		newRecord.expectedVersion = &v
+	}
 	newRecord.customVisibility.Reset(m.customVisibility.GetAll())
 
 	data := m.data.GetAll()
@@ -1306,6 +1334,15 @@ func (record *Record) PublicExport() map[string]any {
 		if !record.ignoreEmailVisibility && !record.GetBool(FieldNameEmailVisibility) {
 			delete(export, FieldNameEmail)
 		}
+	}
+
+	// export the reserved optimistic-concurrency version for writable
+	// (base/auth) collections once the record has a persisted version.
+	// It is a system-managed value and is always visible to clients so that
+	// they can submit it as a write precondition. Synthetic unsaved records
+	// and tables without the column keep the historical JSON shape.
+	if !record.Collection().IsView() && record.recordVersion > 0 {
+		export[RecordVersionField] = record.recordVersion
 	}
 
 	// add helper collection reference fields

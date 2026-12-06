@@ -43,6 +43,9 @@ func bindFileApi(app core.App, rg *router.RouterGroup[*core.RequestEvent]) {
 	sub := rg.Group("/files")
 	sub.POST("/token", api.fileToken).Bind(RequireAuth())
 	sub.GET("/{collection}/{recordId}/{filename}", api.download).Bind(collectionPathRateLimit("", "file"))
+
+	// Resumable, time-limited chunked upload sessions for single file fields.
+	bindChunkUploadApi(app, sub)
 }
 
 type fileApi struct {

@@ -60,6 +60,34 @@ func NewFileFromPath(path string) (*File, error) {
 	return f, nil
 }
 
+// NewFileFromLocalPath creates a new File instance from the provided local
+// file path and uses originalName (instead of the path base name) as the
+// original upload filename for extension detection and metadata.
+//
+// This is useful for server-side staged files (eg. assembled chunk uploads)
+// whose on-disk path has a generated/temporary name but whose logical
+// original name must be preserved.
+func NewFileFromLocalPath(path string, originalName string) (*File, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("cannot create file from directory path %q", path)
+	}
+	if strings.TrimSpace(originalName) == "" {
+		originalName = info.Name()
+	}
+
+	f := &File{}
+	f.Reader = &PathReader{Path: path}
+	f.Size = info.Size()
+	f.OriginalName = originalName
+	f.Name = normalizeName(f.Reader, f.OriginalName)
+
+	return f, nil
+}
+
 // NewFileFromBytes creates a new File instance from the provided byte slice.
 func NewFileFromBytes(b []byte, name string) (*File, error) {
 	size := len(b)

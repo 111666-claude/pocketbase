@@ -196,6 +196,11 @@ func loadAuthToken() *hook.Handler[*core.RequestEvent] {
 				return e.Next()
 			}
 
+			// scoped service tokens are handled by loadServiceToken
+			if strings.HasPrefix(token, core.ServiceTokenPrefix) {
+				return e.Next()
+			}
+
 			record, err := e.App.FindAuthRecordByToken(token, core.TokenTypeAuth)
 			if err != nil {
 				e.App.Logger().Debug("loadAuthToken failure", "error", err)

@@ -1,5 +1,10 @@
 ## v0.40.6 (WIP)
 
+- Added revocable scoped service tokens for auth collections (`pbst_` credentials stored as SHA-256 hashes in the system `_service_tokens` collection).
+    A token explicitly declares the allowed collections, read/write actions and expiration; requests authenticated with a service token act as the owning auth record and are additionally constrained by the token scope **intersected** with the collection's original API rules. The scope is read only from the persisted token row and cannot be widened via request parameters. Tokens support rotation with an optional brief overlap window, and revocation/deletion takes effect on the next request. Ordinary user login JWTs are unchanged. Management endpoints: `POST/GET /api/service-tokens`, `GET/PATCH/DELETE /api/service-tokens/{id}`, `POST /api/service-tokens/{id}/revoke` and `POST /api/service-tokens/{id}/rotate` (superusers only). Service-token requests are restricted to the collection record CRUD and batch endpoints and are annotated in the request activity logs with the token id/name and scope.
+
+- Fixed the `/api/sql` `affectedRows` value for pure DDL statements (CREATE/DROP/ALTER/DETACH), which could report a stale `sqlite3_changes()` value from a reused pooled connection.
+
 - Replaced the GitHub update command with update from the new host in relation to [#7841](https://github.com/pocketbase/pocketbase/discussions/7841).
     Note that this will be most likely the last release here on GitHub. The next time when you run update, new releases will be fetched from `https://ganigeorgiev.com` _(there is nothing there yet)_.
 

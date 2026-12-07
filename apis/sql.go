@@ -130,6 +130,15 @@ func executeQuery(app core.App, query string, maxRows int) (*runSQLResult, error
 				txApp.Logger().Debug("Unable to fetch affected rows", slog.String("error", err.Error()))
 			}
 
+			// DDL statements (CREATE/DROP/ALTER/DETACH) don't modify rows.
+			// Some drivers (eg. modernc sqlite) report the connection's last
+			// sqlite3_changes() value, which can be stale from a previous DML
+			// statement on a reused pooled connection, so normalize pure DDL
+			// to the semantically correct zero.
+			if isPureDDLQuery(query) {
+				result.AffectedRows = 0
+			}
+
 			return nil
 		})
 		if txErr != nil {
@@ -191,4 +200,29 @@ func executeQuery(app core.App, query string, maxRows int) (*runSQLResult, error
 	}
 
 	return result, nil
+}
+
+// isPureDDLQuery reports whether query is a single DDL statement
+// (CREATE/DROP/ALTER/DETACH), optionally terminated by a semicolon.
+//
+// Multi-statement queries (eg. "CREATE TABLE ...; INSERT INTO ...") are not
+// considered pure DDL because their driver result reflects the trailing DML.
+func isPureDDLQuery(query string) bool {
+	q := strings.TrimSpace(query)
+	q = strings.TrimSuffix(q, ";")
+	q = strings.TrimSpace(q)
+
+	// a statement separator means there are multiple statements
+	if strings.Contains(q, ";") {
+		return false
+	}
+
+	upper := strings.ToUpper(q)
+	for _, prefix := range []string{"CREATE", "DROP", "ALTER", "DETACH"} {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+
+	return false
 }

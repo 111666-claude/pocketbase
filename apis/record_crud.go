@@ -39,6 +39,10 @@ func recordsList(e *core.RequestEvent) error {
 		return e.NotFoundError("Missing collection context.", err)
 	}
 
+	if err := checkServiceTokenScope(e, collection, core.ServiceTokenActionRead); err != nil {
+		return err
+	}
+
 	err = checkCollectionRateLimit(e, collection, "list")
 	if err != nil {
 		return err
@@ -147,6 +151,10 @@ func recordView(e *core.RequestEvent) error {
 		return e.NotFoundError("Missing collection context.", err)
 	}
 
+	if err := checkServiceTokenScope(e, collection, core.ServiceTokenActionRead); err != nil {
+		return err
+	}
+
 	err = checkCollectionRateLimit(e, collection, "view")
 	if err != nil {
 		return err
@@ -215,6 +223,10 @@ func recordCreate(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 
 		if collection.IsView() {
 			return e.BadRequestError("Unsupported collection type.", nil)
+		}
+
+		if err := checkServiceTokenScope(e, collection, core.ServiceTokenActionWrite); err != nil {
+			return err
 		}
 
 		err = checkCollectionRateLimit(e, collection, "create")
@@ -400,6 +412,10 @@ func recordUpdate(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 			return e.BadRequestError("Unsupported collection type.", nil)
 		}
 
+		if err := checkServiceTokenScope(e, collection, core.ServiceTokenActionWrite); err != nil {
+			return err
+		}
+
 		err = checkCollectionRateLimit(e, collection, "update")
 		if err != nil {
 			return err
@@ -537,6 +553,10 @@ func recordDelete(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 
 		if collection.IsView() {
 			return e.BadRequestError("Unsupported collection type.", nil)
+		}
+
+		if err := checkServiceTokenScope(e, collection, core.ServiceTokenActionWrite); err != nil {
+			return err
 		}
 
 		err = checkCollectionRateLimit(e, collection, "delete")

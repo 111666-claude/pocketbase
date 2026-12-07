@@ -13,7 +13,9 @@ import (
 func TestCollectionsImport(t *testing.T) {
 	t.Parallel()
 
-	totalCollections := 16
+	// 17 fixture collections including the system "_service_tokens"
+	// collection added by the service token feature migration.
+	totalCollections := 17
 
 	scenarios := []tests.ApiScenario{
 		{
